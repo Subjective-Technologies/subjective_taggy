@@ -168,6 +168,21 @@ class DatabaseManager:
         """)
         self.conn.commit()
 
+        # Ensure the status tags exist as soon as the schema is created (not
+        # only once the left pane happens to render). Branch always needs a
+        # "Doing" tag to put on a freshly branched child task, including
+        # right after File -> Open Database on a brand-new file.
+        cursor.execute("SELECT name FROM tags WHERE name IN ('Doing', 'Completed')")
+        existing_status_names = {row[0] for row in cursor.fetchall()}
+        status_seed = [("Doing", "#FF0000"), ("Completed", "#00FF00")]
+        for name, color in status_seed:
+            if name not in existing_status_names:
+                cursor.execute(
+                    "INSERT OR IGNORE INTO tags (name, color, background_image) VALUES (?, ?, ?)",
+                    (name, color, None)
+                )
+        self.conn.commit()
+
         # Migrate existing tasks table to add parent_id / assignee columns.
         existing_task_columns = {row[1] for row in cursor.execute("PRAGMA table_info(tasks)").fetchall()}
         if "parent_id" not in existing_task_columns:
@@ -646,6 +661,53 @@ from datetime import datetime
 
 # Assume that TagWidget, Tag, and DatabaseManager classes are defined elsewhere.
 
+
+class TaskTextViewer(QTextEdit):
+    """
+    QTextEdit used for a task card's body text.
+
+    While the task is only being displayed (read-only, the normal state),
+    a right-click must open the task's own menu (Edit/Delete/Branch/Best
+    Assignee/Copy Task Text) -- QTextEdit's built-in context menu (Copy,
+    Select All, ...) would otherwise intercept the click before it reaches
+    the owning TaskBubble. While the user is actively editing (read-only is
+    off, after double-click or the Edit action), the normal QTextEdit menu
+    is kept so editing commands still work.
+    """
+    def __init__(self, bubble, parent=None):
+        super().__init__(parent)
+        self._bubble = bubble
+
+    def contextMenuEvent(self, event):
+        if self.isReadOnly():
+            self._bubble.contextMenuEvent(event)
+        else:
+            super().contextMenuEvent(event)
+
+    def focusOutEvent(self, event):
+        # While the user is editing (read-only off, after startEditing),
+        # leaving the field -- clicking elsewhere, tabbing away, closing the
+        # window -- must save, exactly like pressing Enter does. finishEditing
+        # itself calls QTextEdit.focusOutEvent(...) directly (bypassing this
+        # override), so this does not recurse.
+        #
+        # One exception: Qt.PopupFocusReason fires when this editor's own
+        # context menu opens (the stock Cut/Copy/Paste menu kept while
+        # isReadOnly() is False -- see contextMenuEvent above). That is not
+        # the user leaving the field; ending editing then would save a
+        # half-typed draft and turn the field read-only before the chosen
+        # command even runs. Keep editing active through that popup; only a
+        # focus-out with a real reason (mouse click elsewhere, tab away,
+        # window close, ...) saves.
+        if not self.isReadOnly():
+            if event.reason() == Qt.PopupFocusReason:
+                super().focusOutEvent(event)
+                return
+            self._bubble.finishEditing(event)
+            return
+        super().focusOutEvent(event)
+
+
 class TaskBubble(QWidget):
     current_filter_tag = None
     # Balanced card body height range (text area only).
@@ -677,7 +739,7 @@ class TaskBubble(QWidget):
         self.setLayout(self.layout)
 
         # Create a QTextEdit to display (and later edit) the task text.
-        self.textEdit = QTextEdit(self)
+        self.textEdit = TaskTextViewer(self, self)
         self.textEdit.setText(self.task.text)
         self.textEdit.setFont(self.taskBubbleFont)
         self.textEdit.setFrameStyle(QTextEdit.NoFrame)
@@ -1593,23 +1655,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(statusContainer, stretch=0)
 
         # Populate Status Tags.
-        existing_tags = self.db_manager.getTags()
-        status_tags = {"Doing": None, "Completed": None}
-        for tag in existing_tags:
-            if tag.name in status_tags:
-                status_tags[tag.name] = tag
-        for status, tag in status_tags.items():
-            if not tag:
-                if status == "Doing":
-                    tag = Tag(status, color="#FF0000")
-                elif status == "Completed":
-                    tag = Tag(status, color="#00FF00")
-                tag.save(self.db_manager)
-            btn = TagWidget(tag, db_manager=self.db_manager)
-            if tag.name in ["Doing", "Completed"]:
-                btn.deleteButton.hide()
-            self.statusTagLayout.addWidget(btn)
-        self.statusTagLayout.addStretch()
+        self.refreshStatusTagButtons()
 
         # New Tag Input — pinned bottom.
         newTagContainer = QWidget()
@@ -1631,6 +1677,35 @@ class MainWindow(QMainWindow):
         leftWidget.setMaximumWidth(420)
         return leftWidget
 
+
+    def refreshStatusTagButtons(self):
+        """
+        (Re)build the Doing/Completed buttons in statusTagLayout from
+        self.db_manager. Used both on initial setup and after File -> Open
+        Database, so these buttons never keep a Tag object (and tag id)
+        bound to the previous, now-disconnected database.
+        """
+        while self.statusTagLayout.count():
+            item = self.statusTagLayout.takeAt(0)
+            if item and item.widget():
+                item.widget().deleteLater()
+        existing_tags = self.db_manager.getTags()
+        status_tags = {"Doing": None, "Completed": None}
+        for tag in existing_tags:
+            if tag.name in status_tags:
+                status_tags[tag.name] = tag
+        for status, tag in status_tags.items():
+            if not tag:
+                if status == "Doing":
+                    tag = Tag(status, color="#FF0000")
+                elif status == "Completed":
+                    tag = Tag(status, color="#00FF00")
+                tag.save(self.db_manager)
+            btn = TagWidget(tag, db_manager=self.db_manager)
+            if tag.name in ["Doing", "Completed"]:
+                btn.deleteButton.hide()
+            self.statusTagLayout.addWidget(btn)
+        self.statusTagLayout.addStretch()
 
     def updateTagList(self):
         search_text = self.tagSearchField.text()
@@ -1773,6 +1848,23 @@ class MainWindow(QMainWindow):
         if fileName:
             self.db_manager.disconnect()
             self.db_manager = DatabaseManager(fileName)
+            # TaskListWidget (and the cards it creates) must stop using the
+            # disconnected manager, or Branch/Best Assignee fail against a
+            # closed connection after switching databases.
+            self.taskListWidget.db_manager = self.db_manager
+            # The dedicated Doing/Completed status buttons hold Tag objects
+            # (and tag ids) from the previous database; rebuild them from the
+            # newly opened one so dragging a status tag onto a card -- or a
+            # freshly branched task -- doesn't use a stale id.
+            self.refreshStatusTagButtons()
+            # tagFilterWidget also holds Tag objects (and tag ids) from the
+            # previous database. updateTaskList() turns those into
+            # filters["tags"] ids and queries the *new* database with them,
+            # which can silently hide the new database's tasks or match
+            # unrelated tags that happen to share an id. Clear the filter so
+            # the newly opened database starts unfiltered, exactly like a
+            # fresh launch.
+            self.tagFilterWidget.clearFilters()
             self.updateTagList()
             self.updateTaskList()
             self.statusBar().showMessage(f"Switched to database: {fileName}")
