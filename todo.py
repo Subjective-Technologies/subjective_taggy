@@ -168,6 +168,49 @@ class DatabaseManager:
         """)
         self.conn.commit()
 
+        # Migrate existing tasks table to add parent_id / assignee columns.
+        existing_task_columns = {row[1] for row in cursor.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "parent_id" not in existing_task_columns:
+            cursor.execute("ALTER TABLE tasks ADD COLUMN parent_id INTEGER")
+        if "assignee" not in existing_task_columns:
+            cursor.execute("ALTER TABLE tasks ADD COLUMN assignee TEXT")
+        self.conn.commit()
+
+        # Create people table (humans and AI agents eligible for assignment).
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS people (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE,
+                kind TEXT,
+                skills TEXT
+            )
+        """)
+        self.conn.commit()
+
+        # Seed the people table only when it is empty, so custom rows survive restarts.
+        cursor.execute("SELECT COUNT(*) FROM people")
+        if cursor.fetchone()[0] == 0:
+            seed_people = [
+                ("Architect Agent", "agent", "architecture planning system design requirements"),
+                ("Selenium Agent", "agent", "testing selenium qa automation browser"),
+                ("Coder Agent", "agent", "python qt sqlite coding implementation"),
+                ("Code Review Agent", "agent", "code review quality security refactoring"),
+                ("Human User", "human", "product decisions prioritization general"),
+            ]
+            cursor.executemany(
+                "INSERT INTO people (name, kind, skills) VALUES (?, ?, ?)",
+                seed_people
+            )
+            self.conn.commit()
+
+    def getPeople(self):
+        """
+        Retrieves all people (humans and AI agents) eligible for assignment.
+        """
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT * FROM people")
+        return [dict(row) for row in cursor.fetchall()]
+
     def getTasks(self, filters=None):
         """
         Retrieves tasks from the database.
@@ -243,10 +286,16 @@ class DatabaseManager:
         """
         cursor = self.conn.cursor()
         if task.id is None:
-            cursor.execute("INSERT INTO tasks (text) VALUES (?)", (task.text,))
+            cursor.execute(
+                "INSERT INTO tasks (text, parent_id, assignee) VALUES (?, ?, ?)",
+                (task.text, task.parent_id, task.assignee)
+            )
             task.id = cursor.lastrowid
         else:
-            cursor.execute("UPDATE tasks SET text=? WHERE id=?", (task.text, task.id))
+            cursor.execute(
+                "UPDATE tasks SET text=?, parent_id=?, assignee=? WHERE id=?",
+                (task.text, task.parent_id, task.assignee, task.id)
+            )
             # For simplicity, delete all tag assignments and reinsert.
             cursor.execute("DELETE FROM task_tags WHERE task_id=?", (task.id,))
         # Insert tag assignments.
@@ -307,11 +356,13 @@ class Tag:
 
 
 class Task:
-    def __init__(self, text, tags=None, id=None, timestamp=""):
+    def __init__(self, text, tags=None, id=None, timestamp="", parent_id=None, assignee=None):
         self.id = id
         self.text = text
         self.tags = tags if tags else []
         self.timestamp = timestamp  # timestamp is a string in ISO format
+        self.parent_id = parent_id  # id of the task this one was branched from, or None
+        self.assignee = assignee  # name of the assigned person/agent, or None
 
     def save(self, db_manager: DatabaseManager):
         db_manager.saveTask(self)
@@ -334,12 +385,114 @@ class Task:
         else:
             # Use current timestamp as fallback.
             ts = datetime.now().isoformat()
+        # Older databases may not have the parent_id / assignee columns yet.
+        parent_id = data["parent_id"] if "parent_id" in data.keys() else None
+        assignee = data["assignee"] if "assignee" in data.keys() else None
         return Task(
             text=data["text"],
             id=data["id"],
             tags=[],
-            timestamp=ts
+            timestamp=ts,
+            parent_id=parent_id,
+            assignee=assignee
         )
+
+
+STATUS_TAG_NAMES = ("Doing", "Completed", "Note")
+
+
+def _tokenize(text):
+    """Lowercase alphanumeric tokens, as a set."""
+    if not text:
+        return set()
+    return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _task_tokens(task_text, tag_names):
+    """Tokens from the task text and its non-status tags."""
+    tokens = set(_tokenize(task_text))
+    for name in tag_names:
+        if name in STATUS_TAG_NAMES:
+            continue
+        tokens |= _tokenize(name)
+    return tokens
+
+
+def _tag_name_list(tag_names):
+    """Accept a list of tag names or one whitespace-separated string."""
+    if not tag_names:
+        return []
+    if isinstance(tag_names, str):
+        return tag_names.split()
+    return list(tag_names)
+
+
+def _affinity_from_tokens(task_tokens, person_text):
+    """Single scorer: |task_tokens ∩ person_tokens| / |task_tokens| (0 if no task tokens)."""
+    if not task_tokens:
+        return 0
+    overlap = task_tokens & _tokenize(person_text)
+    return len(overlap) / len(task_tokens)
+
+
+def computational_affinity(task_text, tag_names, person_text):
+    """
+    Local token-overlap affinity score, used in place of a network ranking service.
+
+    task_text: the task's text.
+    tag_names: the task's tag names, as a list or one whitespace-separated
+        string ("" when there are none). Status tags (Doing, Completed, Note)
+        are ignored.
+    person_text: "name skills" for the candidate person/agent.
+
+    affinity = |task_tokens ∩ person_tokens| / |task_tokens|
+    """
+    task_tokens = _task_tokens(task_text, _tag_name_list(tag_names))
+    return _affinity_from_tokens(task_tokens, person_text)
+
+
+def best_assignees(task_text, tag_names, people, limit=10):
+    """
+    Rank candidate people/agents by computational affinity to a task.
+
+    task_text: the task's text.
+    tag_names: list of the task's tag name strings (status tags are ignored).
+    people: list of dicts/rows with "name", "kind", "skills".
+    Returns at most `limit` dicts: {"name", "kind", "skills", "affinity"},
+    sorted by affinity descending, then name ascending.
+    """
+    names = _tag_name_list(tag_names)
+    ranked = []
+    for person in people:
+        name = person["name"]
+        skills = person["skills"] if person["skills"] else ""
+        kind = person["kind"]
+        affinity = computational_affinity(task_text, names, f"{name} {skills}")
+        ranked.append({"name": name, "kind": kind, "skills": skills, "affinity": affinity})
+    ranked.sort(key=lambda r: (-r["affinity"], r["name"]))
+    return ranked[:limit]
+
+
+def branch_task_record(parent_task, all_tags):
+    """
+    Build a new Task (not yet saved) that branches off `parent_task`:
+    same text, parent_id set to the parent's id, status tag forced to
+    "Doing" only (dropping any copied Completed/Note), other tags copied,
+    assignee not copied, fresh timestamp.
+    """
+    doing_tag = next((t for t in parent_task.tags if t.name == "Doing"), None)
+    if doing_tag is None:
+        doing_tag = next((t for t in all_tags if t.name == "Doing"), None)
+    new_tags = [t for t in parent_task.tags if t.name not in STATUS_TAG_NAMES]
+    if doing_tag is not None:
+        new_tags = [doing_tag] + new_tags
+    return Task(
+        parent_task.text,
+        tags=new_tags,
+        timestamp=datetime.now().isoformat(),
+        parent_id=parent_task.id,
+        assignee=None
+    )
 
 
 # =============================================================================
@@ -554,6 +707,17 @@ class TaskBubble(QWidget):
         self.timestampLabel.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.timestampLabel.adjustSize()
 
+        # Create a small assignee label (chrome overlay), shown only when set.
+        assignee_text = ("Assignee: " + self.task.assignee) if getattr(self.task, "assignee", None) else ""
+        self.assigneeLabel = QLabel(assignee_text, self)
+        self.assigneeLabel.setStyleSheet(
+            "background-color: rgba(0,0,0,160); color: #93C5FD; font-size: 9pt;"
+            "padding: 2px 6px; border-radius: 4px;"
+        )
+        self.assigneeLabel.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.assigneeLabel.setVisible(bool(assignee_text))
+        self.assigneeLabel.adjustSize()
+
         # Create a horizontal layout for tag buttons.
         self.tagLayout = QHBoxLayout()
         self.tagLayout.setSpacing(4)
@@ -627,6 +791,22 @@ class TaskBubble(QWidget):
         if hasattr(self, "timestampLabel"):
             self.timestampLabel.adjustSize()
             self.timestampLabel.move(margin, margin)
+        if hasattr(self, "assigneeLabel"):
+            self.assigneeLabel.adjustSize()
+            y = margin
+            if hasattr(self, "timestampLabel") and self.timestampLabel.text():
+                y += self.timestampLabel.height() + gap
+            self.assigneeLabel.move(margin, y)
+            # Keep the task text clear of the chrome overlay: the default top
+            # padding (28) only covers the timestamp row, so grow it when the
+            # assignee label is shown.
+            if hasattr(self, "layout") and isinstance(self.layout, QVBoxLayout):
+                top = 28
+                if self.assigneeLabel.isVisibleTo(self):
+                    top = max(top, y + self.assigneeLabel.height() + gap)
+                m = self.layout.contentsMargins()
+                if m.top() != top:
+                    self.layout.setContentsMargins(m.left(), top, m.right(), m.bottom())
 
     def adjustTextEditHeight(self):
         self.textEdit.document().setTextWidth(max(40, self._card_width - 28))
@@ -679,10 +859,68 @@ class TaskBubble(QWidget):
     def contextMenuEvent(self, event):
         print("contextMenuEvent: showing context menu", flush=True)
         menu = QMenu(self)
+
+        editAction = QAction("Edit", self)
+        editAction.triggered.connect(self.startEditing)
+        menu.addAction(editAction)
+
+        deleteAction = QAction("Delete", self)
+        deleteAction.triggered.connect(self.deleteTask)
+        menu.addAction(deleteAction)
+
+        branchAction = QAction("Branch", self)
+        branchAction.triggered.connect(self.branchTask)
+        menu.addAction(branchAction)
+
+        bestAssigneeAction = QAction("Best Assignee", self)
+        bestAssigneeAction.triggered.connect(lambda: self.showBestAssignees(event.globalPos()))
+        menu.addAction(bestAssigneeAction)
+
         copyAction = QAction("Copy Task Text", self)
         copyAction.triggered.connect(lambda: QApplication.clipboard().setText(self.task.text))
         menu.addAction(copyAction)
+
         menu.exec_(event.globalPos())
+
+    def branchTask(self):
+        """Create a new task whose parent is this task."""
+        print("branchTask called", flush=True)
+        if not self.db_manager:
+            return
+        all_tags = self.db_manager.getTags()
+        child = branch_task_record(self.task, all_tags)
+        child.save(self.db_manager)
+        main_window = self.window()
+        if hasattr(main_window, "updateTaskList"):
+            main_window.updateTaskList()
+
+    def showBestAssignees(self, global_pos):
+        """Pop a menu with the best 10 candidates (humans or AI agents) for this task."""
+        print("showBestAssignees called", flush=True)
+        if not self.db_manager:
+            return
+        people = self.db_manager.getPeople()
+        tag_names = [t.name for t in self.task.tags]
+        ranked = best_assignees(self.task.text, tag_names, people)
+        menu = QMenu(self)
+        if not ranked:
+            emptyAction = QAction("No candidates available", self)
+            emptyAction.setEnabled(False)
+            menu.addAction(emptyAction)
+        for candidate in ranked:
+            label = "{} ({}) — {:.2f}".format(candidate["name"], candidate["kind"], candidate["affinity"])
+            action = QAction(label, self)
+            action.triggered.connect(lambda checked=False, c=candidate: self.assignTo(c["name"]))
+            menu.addAction(action)
+        menu.exec_(global_pos)
+
+    def assignTo(self, name):
+        """Set this task's assignee and refresh the card."""
+        print("assignTo called with", name, flush=True)
+        self.task.assignee = name
+        if self.db_manager:
+            self.task.save(self.db_manager)
+        self.setTask(self.task)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls() or event.mimeData().hasFormat("application/x-tag"):
@@ -796,6 +1034,11 @@ class TaskBubble(QWidget):
         self.task = task
         self.textEdit.setText(task.text)
         self.timestampLabel.setText(task.timestamp if task.timestamp else "")
+        if hasattr(self, "assigneeLabel"):
+            assignee_text = ("Assignee: " + task.assignee) if getattr(task, "assignee", None) else ""
+            self.assigneeLabel.setText(assignee_text)
+            self.assigneeLabel.setVisible(bool(assignee_text))
+            self._placeChromeButtons()
         # Clear the thumbnail container.
         print("Clearing thumbnail container...", flush=True)
         while self.thumbnailLayout.count():
